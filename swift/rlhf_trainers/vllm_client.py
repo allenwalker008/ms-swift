@@ -13,12 +13,10 @@ from torch import nn
 from typing import List, Optional, Union
 from urllib.parse import urlparse
 
-from transformers.utils import is_torch_cuda_available, is_torch_npu_available
-
 from swift.infer_engine import AdapterRequest, RequestConfig
 from swift.infer_engine.protocol import ChatCompletionResponse, RolloutInferRequest, RolloutOutput
 from swift.metrics import Metric
-from swift.utils import is_trl_available, is_vllm_ascend_available, is_vllm_available
+from swift.utils import get_torch_device, is_trl_available, is_vllm_ascend_available, is_vllm_available
 from .utils import format_host_for_url, is_valid_ipv6_address, peft_config_to_dict, resolve_hostname
 
 if is_vllm_available():
@@ -115,26 +113,6 @@ class VLLMClient:
         if not all(server_status):
             failed_servers = [self.base_urls[i] for i, status in enumerate(server_status) if not status]
             raise ConnectionError(f'Servers not reachable after {total_timeout}s: {failed_servers}')
-
-    def _device_synchronize(self):
-        if is_torch_npu_available():
-            torch.npu.synchronize()
-        elif is_torch_cuda_available():
-            torch.cuda.synchronize()
-
-    def _device_current_stream(self):
-        if is_torch_npu_available():
-            return torch.npu.current_stream()
-        if is_torch_cuda_available():
-            return torch.cuda.current_stream()
-        return None
-
-    def _broadcast(self, comm, tensor, src):
-        stream = self._device_current_stream()
-        if stream is None:
-            comm.broadcast(tensor, src=src)
-        else:
-            comm.broadcast(tensor, src=src, stream=stream)
 
     def infer(
         self,
@@ -251,9 +229,13 @@ class VLLMClient:
                 if response.status_code != 200:
                     raise Exception(f'Server {i} update failed: {response.text}')
 
-                self._device_synchronize()
-                self._broadcast(self.pynccl_comms[i], weights, src=self.pynccl_comms[i].rank)
-                self._device_synchronize()
+                device = get_torch_device()
+                if hasattr(device, 'synchronize'):
+                    device.synchronize()
+                self.pynccl_comms[i].broadcast(
+                    weights, src=self.pynccl_comms[i].rank, stream=getattr(device, 'current_stream', lambda: None)())
+                if hasattr(device, 'synchronize'):
+                    device.synchronize()
                 self.pynccl_comms[i].group.barrier()
             except Exception as e:
                 errors[i] = e
@@ -298,9 +280,15 @@ class VLLMClient:
                 if response.status_code != 200:
                     raise Exception(f'Server {i} update adapter failed: {response.text}')
 
-                self._device_synchronize()
-                self._broadcast(self.pynccl_comms[i], flattened_tensor, src=self.pynccl_comms[i].rank)
-                self._device_synchronize()
+                device = get_torch_device()
+                if hasattr(device, 'synchronize'):
+                    device.synchronize()
+                self.pynccl_comms[i].broadcast(
+                    flattened_tensor,
+                    src=self.pynccl_comms[i].rank,
+                    stream=getattr(device, 'current_stream', lambda: None)())
+                if hasattr(device, 'synchronize'):
+                    device.synchronize()
                 self.pynccl_comms[i].group.barrier()
             except Exception as e:
                 errors[i] = e
@@ -358,10 +346,14 @@ class VLLMClient:
                     raise Exception(f'Server {i} update adapter failed: {response.text}')
 
                 # Broadcast each tensor individually
-                self._device_synchronize()
+                device = get_torch_device()
+                if hasattr(device, 'synchronize'):
+                    device.synchronize()
                 for name, param in lora_params.items():
-                    self._broadcast(self.pynccl_comms[i], param, src=self.pynccl_comms[i].rank)
-                self._device_synchronize()
+                    self.pynccl_comms[i].broadcast(
+                        param, src=self.pynccl_comms[i].rank, stream=getattr(device, 'current_stream', lambda: None)())
+                if hasattr(device, 'synchronize'):
+                    device.synchronize()
                 self.pynccl_comms[i].group.barrier()
             except Exception as e:
                 errors[i] = e
@@ -399,9 +391,15 @@ class VLLMClient:
                 if response.status_code != 200:
                     raise Exception(f'Server {i} update flattened params failed: {response.text}')
 
-                self._device_synchronize()
-                self._broadcast(self.pynccl_comms[i], flattened_tensor, src=self.pynccl_comms[i].rank)
-                self._device_synchronize()
+                device = get_torch_device()
+                if hasattr(device, 'synchronize'):
+                    device.synchronize()
+                self.pynccl_comms[i].broadcast(
+                    flattened_tensor,
+                    src=self.pynccl_comms[i].rank,
+                    stream=getattr(device, 'current_stream', lambda: None)())
+                if hasattr(device, 'synchronize'):
+                    device.synchronize()
                 self.pynccl_comms[i].group.barrier()
             except Exception as e:
                 errors[i] = e
